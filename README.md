@@ -54,6 +54,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 | 项 | 做法 |
 | --- | --- |
 | 字体 | `Segoe UI Variable`（拉丁，变体加粗）+ `Microsoft YaHei UI`（中文，ttc face 1） |
+| 字体选择 | **按内容自动切换**：含中文的列一律用中文字体，纯拉丁用 Segoe——拉丁字体没有汉字字形，硬用会渲染成方块 |
 | 主文字色 | `#FFFFFF` |
 | 描边 | 纯黑 `#000000`，宽度随 DPI 缩放（150% → 2px） |
 | 警告色 | `#FB923C`（配额 ≥90% 或余额读取失败） |

@@ -214,6 +214,20 @@ def short_model(display_name, model):
     return model
 
 
+def has_cjk(s):
+    """文本里是否含中日韩字符或全角标点。"""
+    return bool(s) and any(
+        "\u2e80" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f"
+        or "\uff00" <= ch <= "\uffef" for ch in s)
+
+
+def is_cjk_font(font):
+    try:
+        return any(k in font.getname()[0] for k in ("YaHei", "SimHei", "Hei"))
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # Codex：直连本地 app-server（实时，绝不用历史快照）
 # --------------------------------------------------------------------------- #
@@ -788,6 +802,7 @@ class Pet:
         self.F_MAIN = load_font(LATIN, px(9))
         self.F_CJK = load_font(CJK, px(9))
         self.F_RIGHT = load_font(LATIN, px(8))
+        self.F_RIGHT_CJK = load_font(CJK, px(8))
 
         self.WIDTH = int(round(340 * s))
         self.HEIGHT = 2 * self.PAD_V + self.ROW_H * max(0, len(self._visible()) - 1)
@@ -865,6 +880,14 @@ class Pet:
 
     def _prepare(self, name, model, metric, right,
                  f_name, f_model, f_metric, f_right):
+        # 中文不能交给拉丁字体（会渲染成 notdef 方块），自动换成中文字体
+        if has_cjk(name) and not is_cjk_font(f_name):
+            f_name = self.F_NAME_CJK
+        if has_cjk(metric) and not is_cjk_font(f_metric):
+            f_metric = self.F_CJK
+        if has_cjk(right) and not is_cjk_font(f_right):
+            f_right = self.F_RIGHT_CJK
+
         w_name = self._w(f_name, name)
         model = model or ""
         w_model = self._w(f_model, model)
@@ -1175,6 +1198,7 @@ class Pet:
         out.append(row)
 
         # --- OpenRouter（纯金额维度：API 不提供 token 数）---
+        # 这一行含中文，必须用中文字体，否则「余额 / 今日」会变成 notdef 方块
         rem = orr.get("remaining")
         today = orr.get("today")
         rem_ok = isinstance(rem, (int, float))
@@ -1182,7 +1206,7 @@ class Pet:
             "OpenRouter", "",
             f"余额 ${rem:.2f}" if rem_ok else "余额 —",
             f"今日 ${today:.2f}" if isinstance(today, (int, float)) else "今日 —",
-            self.F_NAME, self.F_MODEL, self.F_MAIN, self.F_RIGHT)
+            self.F_NAME, self.F_MODEL, self.F_CJK, self.F_RIGHT_CJK)
         row.update(
             key="openrouter", color=C_OR,
             led=led_color("openrouter",
