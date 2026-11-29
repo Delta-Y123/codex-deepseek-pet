@@ -4,6 +4,9 @@
   "visible": true,
   "show_panel": false,
   "show_model": true,
+  "show_codex": true,
+  "show_deepseek": true,
+  "show_openrouter": true,
   "always_on_top": true,
   "pricing": {
     "codex": {

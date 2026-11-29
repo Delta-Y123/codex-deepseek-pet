@@ -86,6 +86,7 @@ C_TEXT, C_DIM = (255, 255, 255), (185, 192, 212)
 C_CODEX, C_DSH = (46, 230, 168), (107, 140, 255)
 C_OK, C_IDLE, C_ERR = (34, 197, 94), (124, 135, 152), (239, 68, 68)
 C_WARN = (251, 146, 60)         # #FB923C
+C_OR = (255, 157, 87)           # OpenRouter 名称色
 C_PANEL, C_BORDER = (18, 22, 42), (43, 51, 80)
 C_LED_RING = (5, 7, 13)
 
@@ -100,7 +101,14 @@ CJK_B = [(_F("msyhbd.ttc"), 1), (_F("msyhbd.ttc"), 0), (_F("msyh.ttc"), 1),
          (_F("msyh.ttc"), 0), (_F("simhei.ttf"), 0)]
 
 BASE_PAD, BASE_GAP, BASE_LED, BASE_LED_GAP = 9, 15, 11, 8
-BASE_H = 60
+BASE_ROW_H, BASE_PAD_V = 26, 17
+
+# OpenRouter
+OR_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
+OR_KEY_URL = "https://openrouter.ai/api/v1/key"
+
+# 数据源：显示顺序与托盘勾选顺序一致
+VIS_KEYS = ("codex", "deepseek", "openrouter")
 
 DEFAULT_CONFIG = {
     "refresh_seconds": 10,
@@ -108,6 +116,9 @@ DEFAULT_CONFIG = {
     "visible": True,
     "show_panel": False,
     "show_model": True,
+    "show_codex": True,
+    "show_deepseek": True,
+    "show_openrouter": True,
     "always_on_top": True,
     "pricing": {
         "codex": {"currency": "USD", "input_per_1m": 1.25,
@@ -554,6 +565,81 @@ def dsh_today_usage():
 
 
 # --------------------------------------------------------------------------- #
+# OpenRouter
+# --------------------------------------------------------------------------- #
+def _read_openrouter_key():
+    """优先环境变量，其次 DSH 凭据文件里的 refs 段。"""
+    for name in ("OPENROUTER_API_KEY", "OR_API_KEY"):
+        v = (os.environ.get(name) or "").strip().strip("'\"")
+        if v:
+            return v
+    if not os.path.exists(CRED_PATH):
+        return None
+    try:
+        txt = open(CRED_PATH, encoding="utf-8").read()
+    except Exception:
+        return None
+    m = re.search(r"^\s*OPENROUTER_API_KEY:\s*(\S+)\s*$", txt, re.M)
+    if m:
+        return m.group(1).strip().strip("'\"")
+    return None
+
+
+_or_cache = {"t": 0, "v": None}
+
+
+def openrouter_usage(min_interval=15):
+    """返回 {remaining, today, week, month}（单位 USD）。失败沿用上次结果。"""
+    now = time.time()
+    if _or_cache["v"] is not None and now - _or_cache["t"] < min_interval:
+        return _or_cache["v"]
+    key = _read_openrouter_key()
+    if not key:
+        return None
+    headers = {"Authorization": "Bearer " + key,
+               "User-Agent": "dsh-pet", "Accept": "application/json"}
+    out = {"remaining": None, "today": None, "week": None, "month": None}
+
+    def fetch(url):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10,
+                                    context=ssl.create_default_context()) as r:
+            return (json.loads(r.read().decode()) or {}).get("data") or {}
+
+    ok = False
+    try:
+        d = fetch(OR_CREDITS_URL)
+        tc, tu = d.get("total_credits"), d.get("total_usage")
+        if isinstance(tc, (int, float)) and isinstance(tu, (int, float)):
+            out["remaining"] = float(tc) - float(tu)
+            ok = True
+    except Exception:
+        pass
+    try:
+        k = fetch(OR_KEY_URL)
+        for src, dst in (("usage_daily", "today"), ("usage_weekly", "week"),
+                         ("usage_monthly", "month")):
+            v = k.get(src)
+            if isinstance(v, (int, float)):
+                out[dst] = float(v)
+                ok = True
+        # key 级上限（若设置了，剩余额度取更小的那个）
+        lr = k.get("limit_remaining")
+        if isinstance(lr, (int, float)):
+            out["key_remaining"] = float(lr)
+            if out["remaining"] is not None:
+                out["remaining"] = min(out["remaining"], out["key_remaining"])
+            else:
+                out["remaining"] = out["key_remaining"]
+    except Exception:
+        pass
+    if ok:
+        _or_cache.update(t=now, v=out)
+        return out
+    return _or_cache["v"]
+
+
+# --------------------------------------------------------------------------- #
 # 汇总
 # --------------------------------------------------------------------------- #
 def collect_all(cfg):
@@ -583,7 +669,9 @@ def collect_all(cfg):
         "last_active": last or None,
     }
     dsh["cost"] = cost_of(unc, cac, out, cfg["pricing"]["dsh"])
-    return {"codex": cx, "dsh": dsh}
+
+    orr = openrouter_usage() or {}
+    return {"codex": cx, "dsh": dsh, "openrouter": orr}
 
 
 # --------------------------------------------------------------------------- #
@@ -689,7 +777,8 @@ class Pet:
         self.GAP = int(round(BASE_GAP * s))
         self.LED = int(round(BASE_LED * s))
         self.LED_GAP = int(round(BASE_LED_GAP * s))
-        self.HEIGHT = int(round(BASE_H * s))
+        self.ROW_H = int(round(BASE_ROW_H * s))
+        self.PAD_V = int(round(BASE_PAD_V * s))
         self.STROKE = 2 if s >= 1.25 else 1
 
         px = lambda pt: max(8, int(round(pt * dpi / 72.0)))
@@ -701,6 +790,11 @@ class Pet:
         self.F_RIGHT = load_font(LATIN, px(8))
 
         self.WIDTH = int(round(340 * s))
+        self.HEIGHT = 2 * self.PAD_V + self.ROW_H * max(0, len(self._visible()) - 1)
+        self._vis_sig = None
+        self._cols = {"x0": self.PAD + self.LED + self.LED_GAP,
+                      "name_col": 0, "metric_x": 0}
+        self._empty = False
 
         root.overrideredirect(True)
         root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
@@ -715,7 +809,6 @@ class Pet:
         self._img_item = self.cv.create_image(0, 0, anchor="nw")
         self._panel_item = None
 
-        self.rows = (int(self.HEIGHT * 0.30), int(self.HEIGHT * 0.74))
         self._place_self()
         self._bind()
         self._start_tray()
@@ -728,14 +821,47 @@ class Pet:
     def _w(self, font, text):
         return font.getlength(text) if text else 0
 
-    def _ensure_width(self, need):
+    def _visible(self):
+        """当前勾选要显示的数据源，顺序固定。"""
+        return [k for k in VIS_KEYS if self.cfg.get("show_" + k, True)]
+
+    def _apply_layout(self, rows):
+        """按可见行重算窗口宽高 + 全局列坐标。
+
+        宽度量化到 40px 台阶：可见集合变化时精确重算（可增可缩），
+        否则只增不减——避免数字跳动导致窗口抖动。
+        """
+        n = len(rows)
+        if n == 0:
+            self._cols = {"x0": self.PAD + self.LED + self.LED_GAP,
+                          "name_col": 0, "metric_x": 0}
+            return
+
+        x0 = self.PAD + self.LED + self.LED_GAP
+        name_col = max(r["w_name"] for r in rows)
+        model_col = max((r["w_model"] for r in rows if r["model"]), default=0)
+        metric_x = x0 + name_col + self.GAP + (model_col + self.GAP if model_col else 0)
+        need = (metric_x + max(r["w_metric"] for r in rows) + self.GAP
+                + max(r["w_right"] for r in rows) + self.PAD)
+
         step = max(8, int(round(40 * self.scale)))
         floor = int(round(300 * self.scale))
-        w = max(floor, -(-int(need) // step) * step)
-        if w > self.WIDTH:
-            self.WIDTH = w
-            self.cv.config(width=w)
+        target = max(floor, -(-int(need) // step) * step)
+
+        sig = (tuple(r["key"] for r in rows), bool(self.cfg.get("show_model", True)))
+        if sig != self._vis_sig:
+            self._vis_sig = sig
+            new_w = target                       # 勾选变化：允许收缩
+        else:
+            new_w = max(self.WIDTH, target)      # 数据变化：只增不减
+
+        new_h = 2 * self.PAD_V + self.ROW_H * (n - 1)
+        if new_w != self.WIDTH or new_h != self.HEIGHT:
+            self.WIDTH, self.HEIGHT = new_w, new_h
+            self.cv.config(width=new_w, height=new_h)
             self._place_self()
+
+        self._cols = {"x0": x0, "name_col": name_col, "metric_x": metric_x}
 
     def _prepare(self, name, model, metric, right,
                  f_name, f_model, f_metric, f_right):
@@ -847,6 +973,19 @@ class Pet:
             pystray.MenuItem("显示模型名", act(self.toggle_model),
                              checked=lambda i: bool(self.cfg.get("show_model", True))),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("显示数据源", pystray.Menu(
+                pystray.MenuItem("Codex", act(lambda: self._toggle_source("codex")),
+                                 checked=lambda i: bool(self.cfg.get("show_codex", True))),
+                pystray.MenuItem("DeepSeek Harness",
+                                 act(lambda: self._toggle_source("deepseek")),
+                                 checked=lambda i: bool(self.cfg.get("show_deepseek", True))),
+                pystray.MenuItem("OpenRouter", act(lambda: self._toggle_source("openrouter")),
+                                 checked=lambda i: bool(self.cfg.get("show_openrouter", True))),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("全部显示",
+                                 act(lambda: self._set_sources(True))),
+            )),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem("位置", pystray.Menu(*[
                 pystray.MenuItem(t, set_pos(v),
                                  checked=lambda i, v=v: self.cfg.get("position") == v,
@@ -886,8 +1025,11 @@ class Pet:
         self.cfg["visible"] = v
         save_config(self.cfg)
         if v:
-            self.root.deiconify()
-            self.root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
+            if self._visible():           # 有数据源才显示，避免闪一下又收起
+                self.root.deiconify()
+                self.root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
+            else:
+                self._empty = True
         else:
             self.root.withdraw()
         self._tray_refresh()
@@ -906,6 +1048,20 @@ class Pet:
 
     def toggle_model(self):
         self.cfg["show_model"] = not self.cfg.get("show_model", True)
+        save_config(self.cfg)
+        self._render()
+        self._tray_refresh()
+
+    def _toggle_source(self, key):
+        k = "show_" + key
+        self.cfg[k] = not self.cfg.get(k, True)
+        save_config(self.cfg)
+        self._render()
+        self._tray_refresh()
+
+    def _set_sources(self, on):
+        for k in VIS_KEYS:
+            self.cfg["show_" + k] = on
         save_config(self.cfg)
         self._render()
         self._tray_refresh()
@@ -964,90 +1120,132 @@ class Pet:
         self.root.after(max(3, int(self.cfg.get("refresh_seconds", 10))) * 1000, self.refresh)
 
     # ---------- 绘制 ----------
-    def _render(self):
+    def _all_rows(self):
+        """三个数据源的行描述（不管有没有勾选），供 _apply_layout 过滤。"""
         show_model = bool(self.cfg.get("show_model", True))
-        if self.data:
-            cx, ds = self.data["codex"], self.data["dsh"]
-            q = cx.get("quota") or {}
-            p = (q.get("primary") or {}).get("used")
-            s = (q.get("secondary") or {}).get("used")
-            p_txt = f"5h {100-p:.0f}%" if isinstance(p, (int, float)) else "5h —"
-            s_txt = f"7d {100-s:.0f}%" if isinstance(s, (int, float)) else "7d —"
-            tok = cx.get("today_tokens")
-            a = self._prepare(
-                "Codex", short_model("Codex", cx.get("model") or "") if show_model else "",
-                f"{p_txt} · {s_txt}",
-                f"{fmt_num(tok) if tok is not None else '—'} tok · "
-                f"{money(cx.get('cost'), self.cfg['pricing']['codex']['currency'])}",
-                self.F_NAME, self.F_MODEL, self.F_MAIN, self.F_RIGHT)
-            bal = ds.get("balance")
-            if bal:
-                total = float(bal.get("balance") or 0) + float(bal.get("bonus") or 0)
-                bal_txt = f"余额 ¥{total:.2f}"
-            else:
-                total, bal_txt = None, "余额 —"
-            b = self._prepare(
-                "DeepSeek", short_model("DeepSeek", ds.get("model") or "") if show_model else "",
-                bal_txt,
-                f"{fmt_num(ds.get('total_tokens', 0))} tok · "
-                f"{money(ds.get('cost'), self.cfg['pricing']['dsh']['currency'])}",
-                self.F_NAME_CJK, self.F_MODEL, self.F_CJK, self.F_RIGHT)
-            win = active_window(self.cfg.get("refresh_seconds", 10))
-            led_a = led_color(
-                "codex",
-                (cx.get("today_tokens"), cx.get("cost"), p, s, cx.get("model"),
-                 cx.get("running")),
-                cx.get("last_active"), cx.get("running"), win)
-            led_b = led_color(
-                "dsh",
-                (ds.get("total_tokens"), round(float(ds.get("cost") or 0), 6), total,
-                 ds.get("running")),
-                ds.get("last_active"), ds.get("running"), win)
-            warn_a = isinstance(p, (int, float)) and p >= 90
-            warn_b = bal is None
-        else:
-            a = self._prepare("Codex", "", "读取中…", "", self.F_NAME, self.F_MODEL,
-                              self.F_MAIN, self.F_RIGHT)
-            b = self._prepare("DeepSeek", "", "读取中…", "", self.F_NAME_CJK,
-                              self.F_MODEL, self.F_CJK, self.F_RIGHT)
-            led_a = led_b = C_IDLE
-            warn_a = warn_b = False
+        win = active_window(self.cfg.get("refresh_seconds", 10))
+        d = self.data or {}
+        cx = d.get("codex") or {}
+        ds = d.get("dsh") or {}
+        orr = d.get("openrouter") or {}
+        out = []
 
-        self._ensure_width(max(a["need"], b["need"]))
+        # --- Codex ---
+        q = cx.get("quota") or {}
+        p = (q.get("primary") or {}).get("used")
+        s = (q.get("secondary") or {}).get("used")
+        p_txt = f"5h {100-p:.0f}%" if isinstance(p, (int, float)) else "5h —"
+        s_txt = f"7d {100-s:.0f}%" if isinstance(s, (int, float)) else "7d —"
+        tok = cx.get("today_tokens")
+        row = self._prepare(
+            "Codex", short_model("Codex", cx.get("model") or "") if show_model else "",
+            f"{p_txt} · {s_txt}",
+            f"{fmt_num(tok) if tok is not None else '—'} tok · "
+            f"{money(cx.get('cost'), self.cfg['pricing']['codex']['currency'])}",
+            self.F_NAME, self.F_MODEL, self.F_MAIN, self.F_RIGHT)
+        row.update(
+            key="codex", color=C_CODEX,
+            led=led_color("codex",
+                          (cx.get("today_tokens"), cx.get("cost"), p, s,
+                           cx.get("model"), cx.get("running")),
+                          cx.get("last_active"), cx.get("running"), win),
+            warn=isinstance(p, (int, float)) and p >= 90)
+        out.append(row)
+
+        # --- DeepSeek ---
+        bal = ds.get("balance")
+        if bal:
+            total = float(bal.get("balance") or 0) + float(bal.get("bonus") or 0)
+            bal_txt = f"余额 ¥{total:.2f}"
+        else:
+            total, bal_txt = None, "余额 —"
+        row = self._prepare(
+            "DeepSeek", short_model("DeepSeek", ds.get("model") or "") if show_model else "",
+            bal_txt,
+            f"{fmt_num(ds.get('total_tokens', 0))} tok · "
+            f"{money(ds.get('cost'), self.cfg['pricing']['dsh']['currency'])}",
+            self.F_NAME_CJK, self.F_MODEL, self.F_CJK, self.F_RIGHT)
+        row.update(
+            key="deepseek", color=C_DSH,
+            led=led_color("dsh",
+                          (ds.get("total_tokens"), round(float(ds.get("cost") or 0), 6),
+                           total, ds.get("running")),
+                          ds.get("last_active"), ds.get("running"), win),
+            warn=bal is None)
+        out.append(row)
+
+        # --- OpenRouter（纯金额维度：API 不提供 token 数）---
+        rem = orr.get("remaining")
+        today = orr.get("today")
+        rem_ok = isinstance(rem, (int, float))
+        row = self._prepare(
+            "OpenRouter", "",
+            f"余额 ${rem:.2f}" if rem_ok else "余额 —",
+            f"今日 ${today:.2f}" if isinstance(today, (int, float)) else "今日 —",
+            self.F_NAME, self.F_MODEL, self.F_MAIN, self.F_RIGHT)
+        row.update(
+            key="openrouter", color=C_OR,
+            led=led_color("openrouter",
+                          (round(today, 4) if isinstance(today, (int, float)) else None,
+                           round(rem, 4) if rem_ok else None, rem_ok),
+                          None, True, win),
+            warn=not rem_ok)
+        out.append(row)
+        return out
+
+    def _render(self):
+        vis = set(self._visible())
+        rows = [r for r in self._all_rows() if r["key"] in vis]
+
+        if not rows:
+            self._empty = True
+            try:
+                self.root.withdraw()
+            except Exception:
+                pass
+            return
+        if self._empty:
+            self._empty = False
+            if self.cfg.get("visible", True):
+                try:
+                    self.root.deiconify()
+                    self.root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
+                except Exception:
+                    pass
+
+        self._apply_layout(rows)
 
         img = Image.new("RGB", (self.WIDTH, self.HEIGHT), KEY)
         d = ImageDraw.Draw(img)
         if self.cfg.get("show_panel"):
             d.rounded_rectangle([0, 0, self.WIDTH - 1, self.HEIGHT - 1], radius=12,
                                 fill=C_PANEL, outline=C_BORDER, width=max(1, self.STROKE - 1))
-        self._draw_row(d, 0, a, led_a, warn_a)
-        self._draw_row(d, 1, b, led_b, warn_b)
+        for i, row in enumerate(rows):
+            self._draw_row(d, row, self.PAD_V + self.ROW_H * i)
 
         self._photo = ImageTk.PhotoImage(img)
         self.last_image = img
         self.cv.itemconfigure(self._img_item, image=self._photo)
 
-    def _draw_row(self, d, idx, p, led, warn):
-        y = self.rows[idx]
-        x0 = self.PAD + self.LED + self.LED_GAP
+    def _draw_row(self, d, p, y):
+        x0 = self._cols["x0"]
         right_x = self.WIDTH - self.PAD
 
         # 状态灯
         r = self.LED // 2
         d.ellipse([self.PAD - 1, y - r - 1, self.PAD + self.LED + 1, y + r + 1],
                   fill=C_LED_RING, outline=STROKE_COLOR, width=self.STROKE)
-        d.ellipse([self.PAD, y - r, self.PAD + self.LED, y + r], fill=led)
+        d.ellipse([self.PAD, y - r, self.PAD + self.LED, y + r], fill=p["led"])
 
         def text(x, s, font, fill, anchor="lm"):
             d.text((x, y), s, font=font, fill=fill, anchor=anchor,
                    stroke_width=self.STROKE, stroke_fill=STROKE_COLOR)
 
-        text(x0, p["name"], p["f_name"], C_CODEX if idx == 0 else C_DSH)
-        mx = x0 + p["w_name"] + self.GAP
+        text(x0, p["name"], p["f_name"], p["color"])
         if p["model"]:
-            text(mx, p["model"], p["f_model"], C_DIM)
-            mx += p["w_model"] + self.GAP
-        text(mx, p["metric"], p["f_metric"], C_WARN if warn else C_TEXT)
+            text(x0 + self._cols["name_col"] + self.GAP, p["model"], p["f_model"], C_DIM)
+        text(self._cols["metric_x"], p["metric"], p["f_metric"],
+             C_WARN if p["warn"] else C_TEXT)
         text(right_x, p["right"], p["f_right"], C_TEXT, anchor="rm")
 
 
