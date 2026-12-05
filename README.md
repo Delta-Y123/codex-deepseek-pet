@@ -1,17 +1,18 @@
-# Codex + DeepSeek Harness 桌面宠物
+# Codex + Antigravity + DeepSeek Harness 桌面宠物
 
-一个 Windows 悬浮小挂件：把 **OpenAI Codex**、**DeepSeek Harness** 和 **OpenRouter**
-三个 AI 服务的用量、额度与花费并排放在屏幕指定角落，透明背景、几乎不占地方。
+一个 Windows 悬浮小挂件：把 **OpenAI Codex**、**Google Antigravity**、**DeepSeek Harness**
+和 **OpenRouter** 四个 AI 服务的用量、额度与花费并排放在屏幕指定角落，透明背景、几乎不占地方。
 
 ![预览](preview.png)
 
 ```
-● Codex       gpt-6.2-sol   5h 100% · 7d 99%    0 tok · $0.00
-● DeepSeek    v4-pro        余额 ¥12.80         41.8M tok · ¥23.35
-● OpenRouter                余额 $13.08         今日 $3.46
+● Codex        gpt-6.2-sol           5h 100% · 7d 99%   332.1K tok · $0.63
+● Antigravity  Gemini 4 Neon (High)  5h 84% · 7d 97%    重置 3h42m · 6d22h
+● DeepSeek     v4-pro                余额 ¥12.80        41.8M tok · ¥23.35
+● OpenRouter                          余额 $13.08        今日 $3.46
 ```
 
-三项可**任意组合显示**（托盘里勾选）。取消勾选的会真正消失，窗口高度和宽度都会跟着收，
+四项可**任意组合显示**（托盘里勾选）。取消勾选的会真正消失，窗口高度和宽度都会跟着收，
 不留空行、不留空白。
 
 **状态灯**：🟢 工作中　⚪ 休息中　🔴 未运行
@@ -21,7 +22,7 @@
 - 判据有两条，取"最近"的一条 —— ① **指标还在变**（Token / 费用 / 余额 / 配额任一与上一轮不同）；
   ② 工具自报的最近活动时间（Codex 线程 `updatedAt` / DSH 会话缓存 mtime）还很近。
 - 窗口 = **3 个刷新周期，下限 60s、上限 300s**：刷新间隔调快，灯也更灵敏。
-- OpenRouter 没有本地进程，灯只看它的「今日消耗」是否在变。
+- Antigravity / OpenRouter 没有本地进程，灯只看它们的额度是否在变。
 
 ## 下载 / 快速开始
 
@@ -58,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 | 主文字色 | `#FFFFFF` |
 | 描边 | 纯黑 `#000000`，宽度随 DPI 缩放（150% → 2px） |
 | 警告色 | `#FB923C`（配额 ≥90% 或余额读取失败） |
-| 列宽 | 按真实字体度量动态排版，**三行列完全全局对齐**（指标列共用同一个 x） |
+| 列宽 | 按真实字体度量动态排版，**所有行列完全全局对齐**（指标列共用同一个 x） |
 | 窗口高度 | 每行 26pt 基准、上下留白 17pt，**行数决定高度**，隐藏一行就矮一行 |
 | 窗口宽度 | 按实际内容自适应（量化 40px 台阶）；勾选变化时精确重算（可增可缩），数据变化时只增不减 → 不抖动 |
 | DPI | 进程 Per-Monitor DPI 感知；字体、留白、描边全部等比缩放 |
@@ -68,8 +69,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 | 位置 | 指标 | 来源 |
 | --- | --- | --- |
 | 第 1 行 | Codex 模型 / 5h·7d 剩余 / 今日 Token / 今日 API 等价费用 | 本地 `codex app-server` JSON-RPC |
-| 第 2 行 | DeepSeek 模型 / 余额 / 今日 Token / 今日费用 | 平台官方接口 + 本地会话数据 |
-| 第 3 行 | **余额 / 今日消耗（USD）** | OpenRouter REST API |
+| 第 2 行 | Antigravity 模型 / 5h·7d 剩余 / **重置倒计时** | 本地 `language_server` 的用量 RPC |
+| 第 3 行 | DeepSeek 模型 / 余额 / 今日 Token / 今日费用 | 平台官方接口 + 本地会话数据 |
+| 第 4 行 | **余额 / 今日消耗（USD）** | OpenRouter REST API |
 
 - **Codex**：`account/rateLimits/read`（5h = `primary` 300 分钟窗口，7d = `secondary`
   10080 分钟窗口）、`account/usage/read`（每日用量桶、逐线程 `estimatedUsageUsdMicros`），
@@ -77,6 +79,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
   这两个账户级接口走网络、各要 5~8 秒，所以改成**后台线程按 30s 轮询**，
   界面刷新只读最新结果（实测采集耗时从 52s 降到 1.6s）；
   逐线程账单按 `(threadId, updatedAt)` 缓存，并设 8s 时间预算。
+- **Antigravity**：POST 到 `http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`，
+  header 带 `x-codeium-csrf-token`。返回 `groups[]`，取 `displayName` 含 "Gemini" 的那组，
+  其中 `gemini-5h` / `gemini-weekly` 两个桶的 `remainingFraction` 就是 5h / 周剩余比例，
+  `resetTime` 换算成倒计时。端口与 csrf 取自 `~/.gemini/antigravity/daemon/hub_*.json`
+  （目录里会残留多个旧文件，**按 pid 存活挑**；用 Win32 `OpenProcess` 校验，
+  不能用 `os.kill(pid, 0)`——那在 Windows 上会真的终止进程）。
+  每次刷新一次 RPC，约 10~30ms。模型名来自 `antigravity_state.pbtxt` 的
+  `last_selected_agent_model`，再经 `GetUserStatus` 的模型表映射成显示名（该响应含头像
+  base64 较大，缓存 5 分钟）。
 - **DeepSeek**：余额读 `platform.deepseek.com/api/v0/users/get_user_summary`，
   **显示的余额 = 普通余额 + 赠金余额**（`normal_wallets` + `bonus_wallets`，赠金一次查询就有，
   不算额外开销）；Token 取自 `~/.dsh/storages/session_projcache` 中**今天创建的会话**。
@@ -90,8 +101,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 - **只显示实时数据**：不读任何历史快照文件；某轮失败时沿用上一轮的实时结果。
 - 标注 `(估)` 的费用按 `config.json` 单价估算。
 
-> OpenRouter 的 API 不提供 token 数（`/api/v1/activity` 需要 management key，普通 key 返回 403），
-> 所以第 3 行只有金额维度。`usage_daily` 的日切边界以 OpenRouter 服务端为准。
+> **Antigravity 没有 token 数**：它的额度按成本计量（官方说明 "Quota is consumed
+> proportionally to the cost of the tokens"），对话库里也没有 token 字段，
+> 所以这一行的右列放的是**两个窗口的重置倒计时**——告诉你额度什么时候回来。
+> 另外它必须**正在运行**才能读到（本地服务由它自己拉起，不像 Codex 可以外部起 app-server），
+> 关掉时该行显示 `5h — · 7d —` / `未运行`。
+>
+> OpenRouter 的 API 同样不提供 token 数（`/api/v1/activity` 需要 management key，普通 key 返回 403），
+> 所以那一行只有金额维度。`usage_daily` 的日切边界以 OpenRouter 服务端为准。
 
 ## 托盘图标（所有设置都在这里）
 
@@ -101,7 +118,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 | 显示背景板 | 透明 ⇄ 深色圆角底板 |
 | 始终置顶 | 切换置顶 |
 | 显示模型名 | 精简模式（去掉模型列，宽度自动收窄） |
-| **显示数据源 ▸** | **Codex / DeepSeek Harness / OpenRouter 三个勾选项，默认全开；另有「全部显示」** |
+| **显示数据源 ▸** | **Codex / Antigravity / DeepSeek Harness / OpenRouter 四个勾选项，默认全开；另有「全部显示」** |
 | 位置 | 右下角 / 左下角 / 右上角 / 左上角 |
 | 刷新间隔 | 5 / 10 / 30 / 60 秒 |
 | 立即刷新 / 打开配置文件 / 退出 | — |
@@ -133,6 +150,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
   "show_panel": false,
   "show_model": true,
   "show_codex": true,
+  "show_antigravity": true,
   "show_deepseek": true,
   "show_openrouter": true,
   "always_on_top": true,

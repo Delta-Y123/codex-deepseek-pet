@@ -45,6 +45,12 @@ DSH_HOME = os.path.join(HOME, ".dsh")
 CRED_PATH = os.path.join(DSH_HOME, ".credentials.yaml")
 DSH_PROJCACHE = os.path.join(DSH_HOME, "storages", "session_projcache", "sessions")
 
+# Antigravity（Google 的 AI IDE）
+AGY_HOME = os.path.join(HOME, ".gemini", "antigravity")
+AGY_DAEMON = os.path.join(AGY_HOME, "daemon")
+AGY_STATE = os.path.join(AGY_HOME, "antigravity_state.pbtxt")
+AGY_SVC = "/exa.language_server_pb.LanguageServerService/"
+
 PLATFORM_ORIGIN = "https://platform.deepseek.com"
 SUMMARY_URL = PLATFORM_ORIGIN + "/api/v0/users/get_user_summary"
 
@@ -87,6 +93,7 @@ C_CODEX, C_DSH = (46, 230, 168), (107, 140, 255)
 C_OK, C_IDLE, C_ERR = (34, 197, 94), (124, 135, 152), (239, 68, 68)
 C_WARN = (251, 146, 60)         # #FB923C
 C_OR = (255, 157, 87)           # OpenRouter 名称色
+C_AGY = (94, 214, 255)          # Antigravity 名称色
 C_PANEL, C_BORDER = (18, 22, 42), (43, 51, 80)
 C_LED_RING = (5, 7, 13)
 
@@ -108,7 +115,7 @@ OR_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 OR_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 # 数据源：显示顺序与托盘勾选顺序一致
-VIS_KEYS = ("codex", "deepseek", "openrouter")
+VIS_KEYS = ("codex", "antigravity", "deepseek", "openrouter")
 
 DEFAULT_CONFIG = {
     "refresh_seconds": 10,
@@ -117,6 +124,7 @@ DEFAULT_CONFIG = {
     "show_panel": False,
     "show_model": True,
     "show_codex": True,
+    "show_antigravity": True,
     "show_deepseek": True,
     "show_openrouter": True,
     "always_on_top": True,
@@ -579,6 +587,157 @@ def dsh_today_usage():
 
 
 # --------------------------------------------------------------------------- #
+# Antigravity（读取本地 language_server 的用量 RPC）
+# --------------------------------------------------------------------------- #
+def pid_alive(pid):
+    """安全判断 pid 是否存活。注意不能用 os.kill(pid,0)——Windows 上它会真的终止进程。"""
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def agy_hub():
+    """返回仍存活的 hub 的 (httpPort, csrfToken)。目录里会残留多个旧文件，按 pid 挑。"""
+    if not os.path.isdir(AGY_DAEMON):
+        return None
+    for fn in glob.glob(os.path.join(AGY_DAEMON, "hub_*.json")):
+        try:
+            with open(fn, encoding="utf-8") as f:
+                j = json.load(f)
+        except Exception:
+            continue
+        port, token, pid = j.get("httpPort"), j.get("csrfToken"), j.get("pid")
+        if not port or not token or not pid_alive(pid):
+            continue
+        return int(port), token
+    return None
+
+
+def _agy_rpc(port, token, method, timeout=6):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{AGY_SVC}{method}",
+        data=b"{}", method="POST",
+        headers={"Content-Type": "application/json",
+                 "x-codeium-csrf-token": token})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _agy_reset_dt(s):
+    if not isinstance(s, str):
+        return None
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def fmt_until(dt):
+    """距离 dt 还有多久，形如 3h51m / 6d22h（分钟向上取整，避免显示 0m）。"""
+    if dt is None:
+        return "—"
+    secs = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    if secs <= 0:
+        return "已重置"
+    if secs < 60:
+        return "<1m"
+    mins = int(secs // 60) + (1 if secs % 60 else 0)
+    d, mins = divmod(mins, 1440)
+    h, m = divmod(mins, 60)
+    if d:
+        return f"{d}d{h}h"
+    if h:
+        return f"{h}h{m}m"
+    return f"{m}m"
+
+
+_agy_model_cache = {"t": 0, "map": None, "plan": None}
+
+
+def _agy_models(port, token):
+    """模型 id → 显示名；GetUserStatus 响应较大（含头像 base64），缓存 5 分钟。"""
+    now = time.time()
+    if _agy_model_cache["map"] is not None and now - _agy_model_cache["t"] < 300:
+        return _agy_model_cache["map"], _agy_model_cache["plan"]
+    try:
+        j = _agy_rpc(port, token, "GetUserStatus", timeout=10)
+    except Exception:
+        return _agy_model_cache["map"] or {}, _agy_model_cache["plan"]
+    st = j.get("userStatus") or {}
+    mapping = {}
+    for m in ((st.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []):
+        mid = (m.get("modelOrAlias") or {}).get("model")
+        label = m.get("label")
+        if mid and label:
+            mapping[mid] = label
+    plan = (st.get("userTier") or {}).get("name")
+    _agy_model_cache.update(t=now, map=mapping, plan=plan)
+    return mapping, plan
+
+
+def _agy_current_model_id():
+    try:
+        with open(AGY_STATE, encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+    except Exception:
+        return None
+    m = re.search(r"last_selected_agent_model:\s*(\S+)", txt)
+    return m.group(1) if m else None
+
+
+def antigravity_quota():
+    """Gemini 组的 5h / 周额度 + 当前模型。Antigravity 没开或接口变了返回 None。"""
+    hub = agy_hub()
+    if hub is None:
+        return None
+    port, token = hub
+    try:
+        j = _agy_rpc(port, token, "RetrieveUserQuotaSummary")
+    except Exception:
+        return None
+    groups = (j.get("response") or {}).get("groups") or []
+    gem = next((g for g in groups
+                if "gemini" in (g.get("displayName") or "").lower()), None)
+    if gem is None:
+        return None
+    out = {"five": None, "week": None, "five_reset": None, "week_reset": None,
+           "model": None, "plan": None}
+    for b in (gem.get("buckets") or []):
+        frac = b.get("remainingFraction")
+        if not isinstance(frac, (int, float)):
+            continue
+        bid = b.get("bucketId") or ""
+        if bid == "gemini-5h":
+            out["five"] = float(frac)
+            out["five_reset"] = _agy_reset_dt(b.get("resetTime"))
+        elif bid == "gemini-weekly":
+            out["week"] = float(frac)
+            out["week_reset"] = _agy_reset_dt(b.get("resetTime"))
+    if out["five"] is None and out["week"] is None:
+        return None
+    mid = _agy_current_model_id()
+    if mid:
+        mapping, plan = _agy_models(port, token)
+        out["model"] = mapping.get(mid) or mid
+        out["plan"] = plan
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # OpenRouter
 # --------------------------------------------------------------------------- #
 def _read_openrouter_key():
@@ -685,7 +844,8 @@ def collect_all(cfg):
     dsh["cost"] = cost_of(unc, cac, out, cfg["pricing"]["dsh"])
 
     orr = openrouter_usage() or {}
-    return {"codex": cx, "dsh": dsh, "openrouter": orr}
+    agy = antigravity_quota() or {}
+    return {"codex": cx, "antigravity": agy, "dsh": dsh, "openrouter": orr}
 
 
 # --------------------------------------------------------------------------- #
@@ -999,6 +1159,8 @@ class Pet:
             pystray.MenuItem("显示数据源", pystray.Menu(
                 pystray.MenuItem("Codex", act(lambda: self._toggle_source("codex")),
                                  checked=lambda i: bool(self.cfg.get("show_codex", True))),
+                pystray.MenuItem("Antigravity", act(lambda: self._toggle_source("antigravity")),
+                                 checked=lambda i: bool(self.cfg.get("show_antigravity", True))),
                 pystray.MenuItem("DeepSeek Harness",
                                  act(lambda: self._toggle_source("deepseek")),
                                  checked=lambda i: bool(self.cfg.get("show_deepseek", True))),
@@ -1149,6 +1311,7 @@ class Pet:
         win = active_window(self.cfg.get("refresh_seconds", 10))
         d = self.data or {}
         cx = d.get("codex") or {}
+        agy = d.get("antigravity") or {}
         ds = d.get("dsh") or {}
         orr = d.get("openrouter") or {}
         out = []
@@ -1173,6 +1336,29 @@ class Pet:
                            cx.get("model"), cx.get("running")),
                           cx.get("last_active"), cx.get("running"), win),
             warn=isinstance(p, (int, float)) and p >= 90)
+        out.append(row)
+
+        # --- Antigravity（结构与 Codex 一致：5h / 周额度）---
+        f5, w7 = agy.get("five"), agy.get("week")
+        f5_txt = f"5h {f5*100:.0f}%" if isinstance(f5, (int, float)) else "5h —"
+        w7_txt = f"7d {w7*100:.0f}%" if isinstance(w7, (int, float)) else "7d —"
+        if agy:
+            right_txt = (f"重置 {fmt_until(agy.get('five_reset'))} · "
+                         f"{fmt_until(agy.get('week_reset'))}")
+        else:
+            right_txt = "未运行"
+        row = self._prepare(
+            "Antigravity", (agy.get("model") or "") if show_model else "",
+            f"{f5_txt} · {w7_txt}", right_txt,
+            self.F_NAME, self.F_MODEL, self.F_MAIN, self.F_RIGHT)
+        row.update(
+            key="antigravity", color=C_AGY,
+            led=led_color("antigravity",
+                          (round(f5, 4) if isinstance(f5, (int, float)) else None,
+                           round(w7, 4) if isinstance(w7, (int, float)) else None),
+                          None, True if agy else None, win),
+            warn=((isinstance(f5, (int, float)) and f5 <= 0.10)
+                  or (isinstance(w7, (int, float)) and w7 <= 0.10)))
         out.append(row)
 
         # --- DeepSeek ---
