@@ -126,19 +126,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 悬浮条本身：**拖动**移动、**双击**刷新、**右键**菜单。
 （透明区域点击穿透，拖动请按住文字或状态灯。）
 
-## 安装位置
+## 项目位置与安装位置
+
+**源码仓库**：`D:\Harness Projects\桌面余额显示宠物\`
+
+**运行时安装位置**（与源码分开，搬家源码不影响已安装的程序）：
 
 | 内容 | 路径 |
 | --- | --- |
 | 程序 | `%LOCALAPPDATA%\Programs\CodexDeepSeekPet\CodexDeepSeekPet.exe` |
 | 配置 | 同目录 `config.json` |
 | 运行日志 | 同目录 `pet.log`（每次启动重写） |
-| 快捷方式 | 开始菜单 / 桌面 / 启动（开机自启） |
+| 快捷方式 | 开始菜单 / 启动（开机自启） |
 
 - **关闭开机自启**：删除
   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\CodexDeepSeekPet.lnk`
-- **卸载**：删除安装目录与三个快捷方式即可（不写注册表）
-- **重新安装**：`powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`
+- **卸载**：删除安装目录与快捷方式即可（不写注册表）
+- **重新安装**：在源码目录执行
+  `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`
+  （会把 `dist\` 里的 exe 复制到上面那个安装位置并重建快捷方式）
 
 ## 配置 `config.json`
 

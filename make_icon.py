@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
-"""生成应用图标 pet.ico。"""
+"""生成应用图标 pet.ico（输出到脚本所在目录，与项目位置无关）。"""
+import os
+
 from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 def face(size):
     s = size
@@ -27,6 +31,6 @@ def face(size):
 
 sizes = [16, 24, 32, 48, 64, 128, 256]
 imgs = [face(s) for s in sizes]
-imgs[-1].save(r"D:\For Desktop Pet\pet.ico", format="ICO",
-              sizes=[(s, s) for s in sizes])
-print("saved pet.ico")
+out = os.path.join(HERE, "pet.ico")
+imgs[-1].save(out, format="ICO", sizes=[(s, s) for s in sizes])
+print("saved", out)
