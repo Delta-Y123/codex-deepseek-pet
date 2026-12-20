@@ -177,6 +177,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 ## 实现说明
 
 - 每次刷新只重绘一张 Pillow 图并替换 `PhotoImage`，**不会闪烁**。
+- **置顶守护**：开启「始终置顶」时每 1.5 秒检查一次。若其他程序、资源管理器重启、锁屏解锁或显卡叠加层让宠物掉出置顶层、或被普通窗口盖住，会自动重新置顶（不抢焦点、不移动位置、不改大小），并在 `pet.log` 记录 `topmost guard: restored (...)`。
 - 三个数据源的行描述先全部构造，再按勾选过滤——所以隐藏某一行时，剩余行会重新排版、
   高度收紧，不会留下空挡；三行全不勾会直接把窗口收起（托盘图标仍在，随时可恢复）。
 - Codex 侧常驻一个 `codex app-server` 子进程做本地 JSON-RPC（官方客户端同做法），

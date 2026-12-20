@@ -21,6 +21,7 @@ import glob
 import time
 import atexit
 import ctypes
+from ctypes import wintypes
 import threading
 import datetime
 import subprocess
@@ -109,6 +110,55 @@ CJK_B = [(_F("msyhbd.ttc"), 1), (_F("msyhbd.ttc"), 0), (_F("msyh.ttc"), 1),
 
 BASE_PAD, BASE_GAP, BASE_LED, BASE_LED_GAP = 9, 15, 11, 8
 BASE_ROW_H, BASE_PAD_V = 26, 17
+
+# --------------------------------------------------------------------------- #
+# 置顶守护（Win32）
+# --------------------------------------------------------------------------- #
+# Tk 的 -topmost 只在调用那一刻把窗口放进置顶层；之后别的程序、任务栏/资源管理器
+# 重启、锁屏解锁或显卡叠加层都可能改变叠放次序。窗口即使仍然可见，也可能被压在
+# 普通窗口后面，看起来就像「宠物突然不见了」。这里定时检查宠物上方是否有遮住它的
+# 普通窗口，有才用 SetWindowPos 重新放回置顶，不抢焦点、不移动、不改大小。
+_u32 = ctypes.windll.user32
+_u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+_u32.GetAncestor.restype = wintypes.HWND
+_u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+_u32.GetWindow.restype = wintypes.HWND
+_u32.IsWindowVisible.argtypes = [wintypes.HWND]
+_u32.IsWindowVisible.restype = wintypes.BOOL
+_u32.IsIconic.argtypes = [wintypes.HWND]
+_u32.IsIconic.restype = wintypes.BOOL
+_u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_u32.GetWindowRect.restype = wintypes.BOOL
+_u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_u32.GetWindowLongW.restype = wintypes.LONG
+_u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_u32.GetClassNameW.restype = ctypes.c_int
+_u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+_u32.SetWindowPos.restype = wintypes.BOOL
+try:
+    _dwmapi = ctypes.windll.dwmapi
+    _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                               ctypes.c_void_p, wintypes.DWORD]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+except Exception:
+    _dwmapi = None
+
+_GA_ROOT = 2
+_GW_HWNDPREV = 3
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_WS_EX_TRANSPARENT = 0x00000020
+_HWND_TOPMOST = wintypes.HWND(-1)
+_SWP_TOPMOST = 0x0001 | 0x0002 | 0x0010 | 0x0400  # NOSIZE|NOMOVE|NOACTIVATE|NOSENDCHANGING
+_TRANSIENT_CLASSES = {
+    "#32768",                  # 系统菜单 / 托盘右键菜单 / 宠物自己的右键菜单
+    "tooltips_class32", "SysShadow", "ForegroundStaging",
+    "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW",
+}
+_TOPMOST_GUARD_MS = 1500
 
 # OpenRouter
 OR_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
@@ -939,6 +989,7 @@ class Pet:
         self.tray = None
         self._dragp = None
         self._photo = None
+        self._guard_failed = False
 
         try:
             dpi = root.winfo_fpixels("1i")
@@ -991,6 +1042,7 @@ class Pet:
         if not self.cfg.get("visible", True):
             root.withdraw()
         self.refresh()
+        self.root.after(_TOPMOST_GUARD_MS, self._topmost_tick)
 
     # ---------- 度量 ----------
     def _w(self, font, text):
@@ -1098,6 +1150,83 @@ class Pet:
         else:
             x, y = sw - self.WIDTH - 8, sh - self.HEIGHT - int(52 * self.scale)
         self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+
+    def _topmost_blocked(self, hwnd):
+        """宠物上面是否压着可见的普通窗口（菜单等临时窗口、任务栏除外）。"""
+        pet = wintypes.RECT()
+        if not _u32.GetWindowRect(hwnd, ctypes.byref(pet)):
+            return False
+        if pet.right <= pet.left or pet.bottom <= pet.top:
+            return False
+        pid = wintypes.DWORD()
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = _u32.GetWindow(hwnd, _GW_HWNDPREV)
+        checked = 0
+        while h and checked < 400:
+            checked += 1
+            ex = _u32.GetWindowLongW(h, _GWL_EXSTYLE)
+            # 置顶带里的其他窗口不会挡住置顶的宠物；置顶位丢了才需要检查普通窗口。
+            if ex & _WS_EX_TOPMOST:
+                h = _u32.GetWindow(h, _GW_HWNDPREV)
+                continue
+            r = wintypes.RECT()
+            if (_u32.IsWindowVisible(h) and not _u32.IsIconic(h)
+                    and not (ex & _WS_EX_TRANSPARENT)
+                    and _u32.GetWindowRect(h, ctypes.byref(r))
+                    and r.right > r.left and r.bottom > r.top
+                    and r.left < pet.right and r.right > pet.left
+                    and r.top < pet.bottom and r.bottom > pet.top):
+                wpid = wintypes.DWORD()
+                _u32.GetWindowThreadProcessId(h, ctypes.byref(wpid))
+                if wpid.value != pid.value:
+                    cls = ctypes.create_unicode_buffer(256)
+                    _u32.GetClassNameW(h, cls, 256)
+                    cloaked = ctypes.c_int(0)
+                    if _dwmapi is not None:
+                        try:
+                            _dwmapi.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked),
+                                                          ctypes.sizeof(cloaked))
+                        except Exception:
+                            pass
+                    if not cloaked.value and cls.value not in _TRANSIENT_CLASSES:
+                        return True
+            h = _u32.GetWindow(h, _GW_HWNDPREV)
+        return False
+
+    def _topmost_tick(self):
+        """周期性守护置顶：不抢焦点；被普通窗口盖住或置顶状态丢失时重新置顶。"""
+        try:
+            if (self.cfg.get("always_on_top", True)
+                    and self.cfg.get("visible", True) and not self._empty
+                    and self.root.state() != "withdrawn"):
+                hwnd = _u32.GetAncestor(self.root.winfo_id(), _GA_ROOT)
+                if hwnd:
+                    ex = _u32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+                    lost_flag = not (ex & _WS_EX_TOPMOST)
+                    blocked = (not lost_flag) and self._topmost_blocked(hwnd)
+                    if lost_flag or blocked:
+                        ok = _u32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_TOPMOST)
+                        ex2 = _u32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+                        if ok and (ex2 & _WS_EX_TOPMOST) and not self._topmost_blocked(hwnd):
+                            if not self._guard_failed:
+                                log("topmost guard: restored ("
+                                    + ("topmost flag lost" if lost_flag else "occluded")
+                                    + ")")
+                            self._guard_failed = False
+                        elif not self._guard_failed:
+                            self._guard_failed = True
+                            log("topmost guard: restore failed")
+                    else:
+                        self._guard_failed = False
+        except Exception as e:  # noqa: BLE001
+            if not self._guard_failed:
+                self._guard_failed = True
+                log(f"topmost guard error: {type(e).__name__}: {e}")
+        finally:
+            try:
+                self.root.after(_TOPMOST_GUARD_MS, self._topmost_tick)
+            except Exception:
+                pass
 
     def _bind(self):
         self.cv.bind("<ButtonPress-1>", self._press)
